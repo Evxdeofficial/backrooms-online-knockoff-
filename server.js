@@ -5,6 +5,9 @@ import { WebSocketServer } from 'ws';
 
 const PORT = process.env.PORT || 3000;
 const N = 203, PS = 3;
+const SPAWN_P = 1 / 80;               // per absent monster, per second
+const VANISH_P = 2 / 9;               // each time nobody is looking at a monster any more
+const HALF_FOV = Math.atan(.66);      // same field of view as the client
 const rnd = n => Math.random() * n | 0;
 
 const MIME = {
@@ -16,6 +19,15 @@ const MIME = {
   '.wav': 'audio/wav',
   '.json': 'application/json; charset=utf-8'
 };
+
+const MONSTERS = [
+  { n: 'Ole', sp: PS * .25, dmg: 100, rate: 2.4 },
+  { n: 'Jan Halvar', sp: PS * .6, dmg: 40, rate: 1.2 },
+  { n: 'Knut Egil', sp: PS * .5, dmg: 25, rate: .6 }
+];
+const resetEntity = e => Object.assign(e, {
+  on: false, x: 0, y: 0, cd: 1, tx: undefined, ty: undefined, flee: 0, fleeId: 0, seenT: 0
+});
 
 function genMap() {
   const M = new Uint8Array(N * N);
@@ -82,6 +94,19 @@ function sendTo(ws, obj) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
 }
 
+function broadcastRoom(room, obj) {
+  const msg = JSON.stringify(obj);
+  for (const p of room.players.values()) {
+    if (p.ws && p.ws.readyState === 1) p.ws.send(msg);
+  }
+}
+
+function newPlayer(id, name, ws) {
+  const s = (N >> 1 | 1) + .5;
+  // D / fAt: cached path-distance field from this player (refreshed 4x per second, only when a monster needs it)
+  return { id, name: sanitizeName(name), x: s, y: s, a: Math.random() * 6.28, hp: 200, alive: true, ws, D: null, fAt: -1, fluteUntil: 0 };
+}
+
 function sendLobbyUpdate(room) {
   const list = [...room.players.values()].map(p => ({
     id: p.id,
@@ -102,35 +127,17 @@ function sendLobbyUpdate(room) {
 
 function createRoom(hostWs, name) {
   const code = makeCode();
-  const M = genMap();
-  const D = new Int32Array(N * N);
-  const Q = new Int32Array(N * N);
-  const startCoord = (N >> 1 | 1) + .5;
   const playerId = nextPlayerId++;
-  const hostPlayer = {
-    id: playerId,
-    name: sanitizeName(name),
-    x: startCoord,
-    y: startCoord,
-    a: Math.random() * 6.28,
-    hp: 200,
-    alive: true,
-    ws: hostWs
-  };
   const room = {
     code,
     hostId: playerId,
     status: 'lobby',
-    M,
-    D,
-    Q,
+    M: genMap(),
+    Q: new Int32Array(N * N),
+    time: 0,
     spawnAcc: 0,
-    players: new Map([[playerId, hostPlayer]]),
-    entities: [
-      { n: 'Ole', sp: PS * .25, dmg: 100, rate: 2.4, on: false, x: 0, y: 0, cd: 1, relocT: 40, tx: undefined, ty: undefined },
-      { n: 'Jan Halvar', sp: PS * .6, dmg: 40, rate: 1.2, on: false, x: 0, y: 0, cd: 1, relocT: 40, tx: undefined, ty: undefined },
-      { n: 'Knut Egil', sp: PS * .5, dmg: 25, rate: .6, on: false, x: 0, y: 0, cd: 1, relocT: 40, tx: undefined, ty: undefined }
-    ]
+    players: new Map([[playerId, newPlayer(playerId, name, hostWs)]]),
+    entities: MONSTERS.map(m => resetEntity({ ...m }))
   };
   rooms.set(code, room);
   clientToRoom.set(hostWs, { code, playerId });
@@ -138,32 +145,20 @@ function createRoom(hostWs, name) {
   return room;
 }
 
-function broadcastRoom(room, obj) {
-  const msg = JSON.stringify(obj);
-  for (const p of room.players.values()) {
-    if (p.ws && p.ws.readyState === 1) p.ws.send(msg);
-  }
-}
-
 function startRoomGame(room) {
   const startCoord = (N >> 1 | 1) + .5;
   room.status = 'playing';
+  room.time = 0;
   room.spawnAcc = 0;
-  for (const e of room.entities) {
-    e.on = false;
-    e.x = 0;
-    e.y = 0;
-    e.cd = 1;
-    e.relocT = 40;
-    e.tx = undefined;
-    e.ty = undefined;
-  }
+  room.entities.forEach(resetEntity);   // all monsters start absent and spawn randomly
   for (const p of room.players.values()) {
     p.x = startCoord;
     p.y = startCoord;
     p.a = Math.random() * 6.28;
     p.hp = 200;
     p.alive = true;
+    p.fAt = -1;
+    p.fluteUntil = 0;
     sendTo(p.ws, {
       type: 'game_start',
       code: room.code,
@@ -178,36 +173,14 @@ function startRoomGame(room) {
   }
 }
 
-function activeRoomPlayers(room) {
-  return [...room.players.values()].filter(p => p.alive);
+function destroyRoom(room, reason) {
+  broadcastRoom(room, { type: 'room_destroyed', reason });
+  for (const p of room.players.values()) clientToRoom.delete(p.ws);
+  rooms.delete(room.code);
 }
 
-function relocateToPlayerGrid(room, e) {
-  const list = activeRoomPlayers(room);
-  if (!list.length) return false;
-  const targetPlayer = list[rnd(list.length)];
-  const cx = targetPlayer.x | 0, cy = targetPlayer.y | 0;
-  const candidates = [];
-  for (let j = -10; j < 10; j++) {
-    for (let i = -10; i < 10; i++) {
-      const x = cx + i, y = cy + j;
-      if (x < 1 || y < 1 || x >= N - 1 || y >= N - 1) continue;
-      const k = y * N + x;
-      if (!room.M[k] && Math.hypot(x + .5 - targetPlayer.x, y + .5 - targetPlayer.y) >= 3) {
-        candidates.push(k);
-      }
-    }
-  }
-  if (!candidates.length) return false;
-  const k = candidates[rnd(candidates.length)];
-  e.x = k % N + .5;
-  e.y = (k / N | 0) + .5;
-  e.tx = undefined;
-  e.ty = undefined;
-  e.on = true;
-  e.cd = 1;
-  e.relocT = 40;
-  return true;
+function activeRoomPlayers(room) {
+  return [...room.players.values()].filter(p => p.alive);
 }
 
 function nearestRoomPlayer(room, x, y) {
@@ -219,29 +192,74 @@ function nearestRoomPlayer(room, x, y) {
   return { player: best, dist: bd };
 }
 
-function mvRoomEntity(room, e, dt) {
-  const { player: p } = nearestRoomPlayer(room, e.x, e.y);
-  if (!p) return;
-  bfsFrom(room.M, p.x, p.y, room.D, room.Q);
-  const cx = e.x | 0, cy = e.y | 0;
+function field(room, p) {
+  if (!p.D) p.D = new Int32Array(N * N);
+  if (room.time - p.fAt >= .25) { bfsFrom(room.M, p.x, p.y, p.D, room.Q); p.fAt = room.time; }
+  return p.D;
+}
+
+/* Does player p have the monster in view? Same cone as the client, and no wall in between. */
+function sees(room, p, e) {
+  const dx = e.x - p.x, dy = e.y - p.y, d = Math.hypot(dx, dy);
+  if (d < .3) return true;
+  const df = Math.atan2(Math.sin(Math.atan2(dy, dx) - p.a), Math.cos(Math.atan2(dy, dx) - p.a));
+  if (Math.abs(df) > HALF_FOV) return false;
+  const steps = Math.ceil(d / .1);
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    if (room.M[((p.y + dy * t) | 0) * N + ((p.x + dx * t) | 0)]) return false;
+  }
+  return true;
+}
+
+/* 1/80 per second per absent monster: appears in a 14x14 area around a random living player */
+function trySpawn(room, e) {
+  const list = activeRoomPlayers(room);
+  if (!list.length) return;
+  const p = list[rnd(list.length)], D = field(room, p), cx = p.x | 0, cy = p.y | 0, c = [];
+  for (let j = -7; j < 7; j++) {
+    for (let i = -7; i < 7; i++) {
+      const x = cx + i, y = cy + j;
+      if (x < 1 || y < 1 || x >= N - 1 || y >= N - 1) continue;
+      const k = y * N + x;
+      if (!room.M[k] && D[k] >= 4 && Math.hypot(x + .5 - p.x, y + .5 - p.y) >= 3) c.push(k);
+    }
+  }
+  if (!c.length) return;
+  const k = c[rnd(c.length)];
+  Object.assign(e, { on: true, x: k % N + .5, y: (k / N | 0) + .5, cd: 1, tx: undefined, ty: undefined, flee: 0, fleeId: 0, seenT: 0 });
+  if (e.n === 'Knut Egil' && p.fluteUntil > room.time) { e.flee = p.fluteUntil - room.time; e.fleeId = p.id; }
+  broadcastRoom(room, { type: 'spawn', n: e.n, target: p.id });
+}
+
+function despawn(room, e) {
+  e.on = false;
+  e.flee = 0;
+  e.tx = undefined;
+  broadcastRoom(room, { type: 'despawn', n: e.n });
+}
+
+/* Moves e towards p (chase) or away from p (flee, 2x speed). Returns 'stuck' if a fleeing monster is cornered. */
+function stepEntity(room, e, p, dt, flee) {
+  const D = field(room, p), ci = (e.y | 0) * N + (e.x | 0);
   let tx, ty;
-  if (room.D[cy * N + cx] === 0) {
+  if (!flee && D[ci] === 0) {
     tx = p.x; ty = p.y; e.tx = undefined;
   } else {
     if (e.tx === undefined || Math.hypot(e.tx - e.x, e.ty - e.y) < .06) {
-      let b = -1, bd = 1e9;
+      let b = -1, bd = flee ? D[ci] : 1e9;
       for (const o of [1, -1, N, -N]) {
-        const n = cy * N + cx + o, d = room.D[n];
+        const n = ci + o, d = D[n];
         if (room.M[n] || d < 0) continue;
-        if (d < bd) { bd = d; b = n; }
+        if (flee ? d > bd : d < bd) { bd = d; b = n; }
       }
-      if (b < 0) return;
+      if (b < 0) return flee ? 'stuck' : undefined;
       e.tx = b % N + .5;
       e.ty = (b / N | 0) + .5;
     }
     tx = e.tx; ty = e.ty;
   }
-  const dx = tx - e.x, dy = ty - e.y, l = Math.hypot(dx, dy) || 1, s = Math.min(e.sp * dt, l);
+  const dx = tx - e.x, dy = ty - e.y, l = Math.hypot(dx, dy) || 1, s = Math.min(e.sp * (flee ? 2 : 1) * dt, l);
   e.x += dx / l * s;
   e.y += dy / l * s;
 }
@@ -264,9 +282,7 @@ function removeClient(ws) {
   if (room.status === 'lobby') {
     sendLobbyUpdate(room);
   } else if (activeRoomPlayers(room).length === 0) {
-    broadcastRoom(room, { type: 'room_destroyed', reason: 'All players died.' });
-    for (const p of room.players.values()) clientToRoom.delete(p.ws);
-    rooms.delete(room.code);
+    destroyRoom(room, 'All players died.');
   }
 }
 
@@ -274,30 +290,42 @@ function tickRoom(room, dt) {
   if (room.status !== 'playing') return;
   const aliveList = activeRoomPlayers(room);
   if (aliveList.length === 0) {
-    broadcastRoom(room, { type: 'room_destroyed', reason: 'All players died.' });
-    for (const p of room.players.values()) clientToRoom.delete(p.ws);
-    rooms.delete(room.code);
+    destroyRoom(room, 'All players died.');
     return;
   }
+  room.time += dt;
 
   if ((room.spawnAcc += dt) >= 1) {
     room.spawnAcc -= 1;
     for (const e of room.entities) {
-      if (!e.on && Math.random() < 1 / 60) relocateToPlayerGrid(room, e);
+      if (!e.on && Math.random() < SPAWN_P) trySpawn(room, e);
     }
   }
 
   for (const e of room.entities) {
     if (!e.on) continue;
-    e.relocT -= dt;
-    if (e.relocT <= 0) {
-      relocateToPlayerGrid(room, e);
-      continue;
+
+    /* 2/9 chance to vanish each time nobody is looking at it any more */
+    if (aliveList.some(p => sees(room, p, e))) {
+      e.seenT += dt;
+    } else {
+      if (e.seenT > .3 && Math.random() < VANISH_P) { despawn(room, e); continue; }
+      e.seenT = 0;
     }
+
     e.cd -= dt;
     const { player: p, dist } = nearestRoomPlayer(room, e.x, e.y);
     if (!p) continue;
-    if (dist > .75) mvRoomEntity(room, e, dt);
+
+    if (e.flee > 0) {                       // scared away by the flute
+      e.flee -= dt;
+      const fp = room.players.get(e.fleeId);
+      const from = fp && fp.alive ? fp : p;
+      if (e.flee <= 0 || stepEntity(room, e, from, dt, true) === 'stuck') despawn(room, e);
+      continue;                             // a fleeing monster never attacks
+    }
+
+    if (dist > .75) stepEntity(room, e, p, dt, false);
     const { player: pAfter, dist: dAfter } = nearestRoomPlayer(room, e.x, e.y);
     if (pAfter && dAfter < 1 && e.cd <= 0) {
       e.cd = e.rate;
@@ -307,9 +335,7 @@ function tickRoom(room, dt) {
         pAfter.alive = false;
         sendTo(pAfter.ws, { type: 'dead' });
         if (activeRoomPlayers(room).length === 0) {
-          broadcastRoom(room, { type: 'room_destroyed', reason: 'All players died.' });
-          for (const pl of room.players.values()) clientToRoom.delete(pl.ws);
-          rooms.delete(room.code);
+          destroyRoom(room, 'All players died.');
           return;
         }
       }
@@ -330,30 +356,52 @@ function tickRoom(room, dt) {
     on: e.on,
     x: e.x,
     y: e.y,
-    relocT: e.relocT
+    flee: e.flee > 0
   }));
   broadcastRoom(room, { type: 'state', players: pList, entities: eList });
 }
 
 const server = http.createServer((req, res) => {
-  const urlPath = req.url === '/' ? '/backrooms.html' : req.url.split('?')[0];
-  const filePath = path.resolve('.', '.' + urlPath);
-  if (!filePath.startsWith(path.resolve('.')) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+  let urlPath;
+  try { urlPath = decodeURIComponent(req.url.split('?')[0]); }   // so "fl%C3%B8yte.mp3" finds "fløyte.mp3"
+  catch { res.writeHead(400); res.end('Bad request'); return; }
+  if (urlPath === '/') urlPath = '/backrooms.html';
+  const root = path.resolve('.');
+  const filePath = path.resolve(root, '.' + urlPath);
+  const ext = path.extname(filePath).toLowerCase();
+  if (!filePath.startsWith(root + path.sep) || !MIME[ext] || path.basename(filePath) === 'server.js' ||
+      !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
     res.writeHead(404);
     res.end('Not found');
     return;
   }
-  const ext = path.extname(filePath).toLowerCase();
-  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+  const size = fs.statSync(filePath).size, type = MIME[ext];
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  if (m && (m[1] || m[2])) {               // Range requests (needed for audio in Safari)
+    let s, e;
+    if (m[1] === '') { s = Math.max(0, size - Number(m[2])); e = size - 1; }
+    else { s = Number(m[1]); e = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1); }
+    if (s > e || s >= size) {
+      res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+      res.end();
+      return;
+    }
+    res.writeHead(206, { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${s}-${e}/${size}`, 'Content-Length': e - s + 1 });
+    fs.createReadStream(filePath, { start: s, end: e }).pipe(res);
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Content-Length': size });
   fs.createReadStream(filePath).pipe(res);
 });
 
 const wss = new WebSocketServer({ server });
 
 wss.on('connection', ws => {
+  ws.on('error', () => {});
   ws.on('message', raw => {
     let data;
     try { data = JSON.parse(raw); } catch { return; }
+    if (!data || typeof data !== 'object') return;
 
     if (data.type === 'create_room') {
       removeClient(ws);
@@ -371,18 +419,7 @@ wss.on('connection', ws => {
       }
       removeClient(ws);
       const playerId = nextPlayerId++;
-      const startCoord = (N >> 1 | 1) + .5;
-      const player = {
-        id: playerId,
-        name: sanitizeName(data.name),
-        x: startCoord,
-        y: startCoord,
-        a: Math.random() * 6.28,
-        hp: 200,
-        alive: true,
-        ws
-      };
-      room.players.set(playerId, player);
+      room.players.set(playerId, newPlayer(playerId, data.name, ws));
       clientToRoom.set(ws, { code: room.code, playerId });
       sendLobbyUpdate(room);
     } else if (data.type === 'start_game') {
@@ -398,11 +435,27 @@ wss.on('connection', ws => {
       if (!room || room.status !== 'playing') return;
       const p = room.players.get(info.playerId);
       if (!p || !p.alive) return;
-      if (typeof data.x === 'number' && Number.isFinite(data.x) && typeof data.y === 'number' && Number.isFinite(data.y)) {
+      if (Number.isFinite(data.x) && Number.isFinite(data.y) && data.x > 0 && data.y > 0 && data.x < N && data.y < N) {
         p.x = data.x;
         p.y = data.y;
       }
-      if (typeof data.a === 'number' && Number.isFinite(data.a)) p.a = data.a;
+      if (Number.isFinite(data.a)) p.a = data.a;
+    } else if (data.type === 'flute') {
+      /* Client: {type:'flute', dur: <seconds the flute sound lasts>}. Knut Egil flees if this player is his target. */
+      const info = clientToRoom.get(ws);
+      if (!info) return;
+      const room = rooms.get(info.code);
+      if (!room || room.status !== 'playing') return;
+      const p = room.players.get(info.playerId);
+      if (!p || !p.alive || p.fluteUntil > room.time) return;
+      const dur = Math.min(15, Math.max(1, Number(data.dur) || 6.5));
+      p.fluteUntil = room.time + dur;
+      for (const e of room.entities) {
+        if (e.n === 'Knut Egil' && e.on && nearestRoomPlayer(room, e.x, e.y).player === p) {
+          e.flee = dur;
+          e.fleeId = p.id;
+        }
+      }
     } else if (data.type === 'leave_room') {
       removeClient(ws);
       sendTo(ws, { type: 'left_room' });
@@ -413,6 +466,9 @@ wss.on('connection', ws => {
     removeClient(ws);
   });
 });
+
+/* keep idle websocket connections alive on hosts that time them out */
+setInterval(() => { for (const c of wss.clients) { try { c.ping(); } catch {} } }, 25000);
 
 let last = Date.now();
 setInterval(() => {
