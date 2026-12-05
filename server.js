@@ -5,9 +5,6 @@ import { WebSocketServer } from 'ws';
 
 const PORT = process.env.PORT || 3000;
 const N = 203, PS = 3;
-const M = new Uint8Array(N * N);
-const D = new Int32Array(N * N);
-const Q = new Int32Array(N * N);
 const rnd = n => Math.random() * n | 0;
 
 const MIME = {
@@ -20,7 +17,8 @@ const MIME = {
   '.json': 'application/json; charset=utf-8'
 };
 
-function gen() {
+function genMap() {
+  const M = new Uint8Array(N * N);
   M.fill(1);
   M[N + 1] = 0;
   const st = [[1, 1]];
@@ -45,9 +43,10 @@ function gen() {
     for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) M[(y0 + j) * N + x0 + i] = (i % 2 && j % 2 && Math.random() < .5) ? 1 : 0;
   }
   M[(N >> 1 | 1) * (N + 1)] = 0;
+  return M;
 }
 
-function bfsFrom(sx0, sy0) {
+function bfsFrom(M, sx0, sy0, D, Q) {
   D.fill(-1);
   let h = 0, t = 0;
   const s = (sy0 | 0) * N + (sx0 | 0);
@@ -62,23 +61,126 @@ function bfsFrom(sx0, sy0) {
   }
 }
 
-gen();
+const rooms = new Map(); // code -> room
+const clientToRoom = new Map(); // ws -> { code, playerId }
+let nextPlayerId = 1;
 
-const players = new Map();
-let nextId = 1;
-
-const E = [
-  { n: 'Ole', sp: PS * .25, dmg: 100, rate: 2.4, on: false, x: 0, y: 0, cd: 1, relocT: 40, tx: undefined, ty: undefined },
-  { n: 'Jan Halvar', sp: PS * .6, dmg: 40, rate: 1.2, on: false, x: 0, y: 0, cd: 1, relocT: 40, tx: undefined, ty: undefined },
-  { n: 'Knut Egil', sp: PS * .5, dmg: 25, rate: .6, on: false, x: 0, y: 0, cd: 1, relocT: 40, tx: undefined, ty: undefined }
-];
-
-function activePlayers() {
-  return [...players.values()].filter(p => p.alive);
+function makeCode() {
+  let code = '';
+  do {
+    code = String(100000 + rnd(900000));
+  } while (rooms.has(code));
+  return code;
 }
 
-function relocateToPlayerGrid(e) {
-  const list = activePlayers();
+function createRoom(hostWs, name) {
+  const code = makeCode();
+  const M = genMap();
+  const D = new Int32Array(N * N);
+  const Q = new Int32Array(N * N);
+  const startCoord = (N >> 1 | 1) + .5;
+  const playerId = nextPlayerId++;
+  const hostPlayer = {
+    id: playerId,
+    name: sanitizeName(name),
+    x: startCoord,
+    y: startCoord,
+    a: Math.random() * 6.28,
+    hp: 200,
+    alive: true,
+    ws: hostWs
+  };
+  const room = {
+    code,
+    hostId: playerId,
+    status: 'lobby', // 'lobby' | 'playing'
+    M,
+    D,
+    Q,
+    spawnAcc: 0,
+    players: new Map([[playerId, hostPlayer]]),
+    entities: [
+      { n: 'Ole', sp: PS * .25, dmg: 100, rate: 2.4, on: false, x: 0, y: 0, cd: 1, relocT: 40, tx: undefined, ty: undefined },
+      { n: 'Jan Halvar', sp: PS * .6, dmg: 40, rate: 1.2, on: false, x: 0, y: 0, cd: 1, relocT: 40, tx: undefined, ty: undefined },
+      { n: 'Knut Egil', sp: PS * .5, dmg: 25, rate: .6, on: false, x: 0, y: 0, cd: 1, relocT: 40, tx: undefined, ty: undefined }
+    ]
+  };
+  rooms.set(code, room);
+  clientToRoom.set(hostWs, { code, playerId });
+  sendLobbyUpdate(room);
+  return room;
+}
+
+function sanitizeName(raw) {
+  const clean = String(raw || '').trim().replace(/\s+/g, ' ').slice(0, 16);
+  return clean || 'Player';
+}
+
+function sendTo(ws, obj) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+
+function broadcastRoom(room, obj) {
+  const msg = JSON.stringify(obj);
+  for (const p of room.players.values()) {
+    if (p.ws && p.ws.readyState === 1) p.ws.send(msg);
+  }
+}
+
+function sendLobbyUpdate(room) {
+  const list = [...room.players.values()].map(p => ({
+    id: p.id,
+    name: p.name,
+    isHost: p.id === room.hostId
+  }));
+  broadcastRoom(room, {
+    type: 'lobby',
+    code: room.code,
+    status: room.status,
+    hostId: room.hostId,
+    players: list
+  });
+}
+
+function startRoomGame(room) {
+  const startCoord = (N >> 1 | 1) + .5;
+  room.status = 'playing';
+  room.spawnAcc = 0;
+  for (const e of room.entities) {
+    e.on = false;
+    e.x = 0;
+    e.y = 0;
+    e.cd = 1;
+    e.relocT = 40;
+    e.tx = undefined;
+    e.ty = undefined;
+  }
+  for (const p of room.players.values()) {
+    p.x = startCoord;
+    p.y = startCoord;
+    p.a = Math.random() * 6.28;
+    p.hp = 200;
+    p.alive = true;
+    sendTo(p.ws, {
+      type: 'game_start',
+      code: room.code,
+      playerId: p.id,
+      N,
+      map: Array.from(room.M),
+      x: p.x,
+      y: p.y,
+      a: p.a,
+      hp: p.hp
+    });
+  }
+}
+
+function activeRoomPlayers(room) {
+  return [...room.players.values()].filter(p => p.alive);
+}
+
+function relocateToPlayerGrid(room, e) {
+  const list = activeRoomPlayers(room);
   if (!list.length) return false;
   const targetPlayer = list[rnd(list.length)];
   const cx = targetPlayer.x | 0, cy = targetPlayer.y | 0;
@@ -88,7 +190,7 @@ function relocateToPlayerGrid(e) {
       const x = cx + i, y = cy + j;
       if (x < 1 || y < 1 || x >= N - 1 || y >= N - 1) continue;
       const k = y * N + x;
-      if (!M[k] && Math.hypot(x + .5 - targetPlayer.x, y + .5 - targetPlayer.y) >= 3) {
+      if (!room.M[k] && Math.hypot(x + .5 - targetPlayer.x, y + .5 - targetPlayer.y) >= 3) {
         candidates.push(k);
       }
     }
@@ -105,29 +207,29 @@ function relocateToPlayerGrid(e) {
   return true;
 }
 
-function nearestPlayer(x, y) {
+function nearestRoomPlayer(room, x, y) {
   let best = null, bd = Infinity;
-  for (const p of activePlayers()) {
+  for (const p of activeRoomPlayers(room)) {
     const d = Math.hypot(p.x - x, p.y - y);
     if (d < bd) { bd = d; best = p; }
   }
   return { player: best, dist: bd };
 }
 
-function mvEntity(e, dt) {
-  const { player: p } = nearestPlayer(e.x, e.y);
+function mvRoomEntity(room, e, dt) {
+  const { player: p } = nearestRoomPlayer(room, e.x, e.y);
   if (!p) return;
-  bfsFrom(p.x, p.y);
+  bfsFrom(room.M, p.x, p.y, room.D, room.Q);
   const cx = e.x | 0, cy = e.y | 0;
   let tx, ty;
-  if (D[cy * N + cx] === 0) {
+  if (room.D[cy * N + cx] === 0) {
     tx = p.x; ty = p.y; e.tx = undefined;
   } else {
     if (e.tx === undefined || Math.hypot(e.tx - e.x, e.ty - e.y) < .06) {
       let b = -1, bd = 1e9;
       for (const o of [1, -1, N, -N]) {
-        const n = cy * N + cx + o, d = D[n];
-        if (M[n] || d < 0) continue;
+        const n = cy * N + cx + o, d = room.D[n];
+        if (room.M[n] || d < 0) continue;
         if (d < bd) { bd = d; b = n; }
       }
       if (b < 0) return;
@@ -141,51 +243,93 @@ function mvEntity(e, dt) {
   e.y += dy / l * s;
 }
 
-function broadcast(obj) {
-  const msg = JSON.stringify(obj);
-  for (const p of players.values()) {
-    if (p.ws.readyState === 1) p.ws.send(msg);
+function removeClient(ws) {
+  const info = clientToRoom.get(ws);
+  if (!info) return;
+  clientToRoom.delete(ws);
+  const room = rooms.get(info.code);
+  if (!room) return;
+  room.players.delete(info.playerId);
+  if (room.players.size === 0) {
+    rooms.delete(room.code);
+    return;
+  }
+  if (room.hostId === info.playerId) {
+    const nextHost = room.players.values().next().value;
+    if (nextHost) room.hostId = nextHost.id;
+  }
+  if (room.status === 'lobby') {
+    sendLobbyUpdate(room);
+  } else if (activeRoomPlayers(room).length === 0) {
+    broadcastRoom(room, { type: 'room_destroyed', reason: 'All players died.' });
+    for (const p of room.players.values()) clientToRoom.delete(p.ws);
+    rooms.delete(room.code);
   }
 }
 
-let spawnAcc = 0;
-function tick(dt) {
-  if (!activePlayers().length) return;
-  if ((spawnAcc += dt) >= 1) {
-    spawnAcc -= 1;
-    for (const e of E) {
-      if (!e.on && Math.random() < 1 / 60) relocateToPlayerGrid(e);
+function tickRoom(room, dt) {
+  if (room.status !== 'playing') return;
+  const aliveList = activeRoomPlayers(room);
+  if (aliveList.length === 0) {
+    broadcastRoom(room, { type: 'room_destroyed', reason: 'All players died.' });
+    for (const p of room.players.values()) clientToRoom.delete(p.ws);
+    rooms.delete(room.code);
+    return;
+  }
+
+  if ((room.spawnAcc += dt) >= 1) {
+    room.spawnAcc -= 1;
+    for (const e of room.entities) {
+      if (!e.on && Math.random() < 1 / 60) relocateToPlayerGrid(room, e);
     }
   }
 
-  for (const e of E) {
+  for (const e of room.entities) {
     if (!e.on) continue;
     e.relocT -= dt;
     if (e.relocT <= 0) {
-      relocateToPlayerGrid(e);
+      relocateToPlayerGrid(room, e);
       continue;
     }
     e.cd -= dt;
-    const { player: p, dist } = nearestPlayer(e.x, e.y);
+    const { player: p, dist } = nearestRoomPlayer(room, e.x, e.y);
     if (!p) continue;
-    if (dist > .75) mvEntity(e, dt);
-    const { player: pAfter, dist: dAfter } = nearestPlayer(e.x, e.y);
+    if (dist > .75) mvRoomEntity(room, e, dt);
+    const { player: pAfter, dist: dAfter } = nearestRoomPlayer(room, e.x, e.y);
     if (pAfter && dAfter < 1 && e.cd <= 0) {
       e.cd = e.rate;
       pAfter.hp = Math.max(0, pAfter.hp - e.dmg);
-      if (pAfter.ws.readyState === 1) {
-        pAfter.ws.send(JSON.stringify({ type: 'hit', dmg: e.dmg, hp: pAfter.hp }));
-      }
+      sendTo(pAfter.ws, { type: 'hit', dmg: e.dmg, hp: pAfter.hp });
       if (pAfter.hp <= 0) {
         pAfter.alive = false;
-        if (pAfter.ws.readyState === 1) pAfter.ws.send(JSON.stringify({ type: 'dead' }));
+        sendTo(pAfter.ws, { type: 'dead' });
+        if (activeRoomPlayers(room).length === 0) {
+          broadcastRoom(room, { type: 'room_destroyed', reason: 'All players died.' });
+          for (const pl of room.players.values()) clientToRoom.delete(pl.ws);
+          rooms.delete(room.code);
+          return;
+        }
       }
     }
   }
 
-  const pList = [...players.values()].map(p => ({ id: p.id, x: p.x, y: p.y, a: p.a, hp: p.hp, alive: p.alive }));
-  const eList = E.map(e => ({ n: e.n, on: e.on, x: e.x, y: e.y, relocT: e.relocT }));
-  broadcast({ type: 'state', players: pList, entities: eList });
+  const pList = [...room.players.values()].map(p => ({
+    id: p.id,
+    name: p.name,
+    x: p.x,
+    y: p.y,
+    a: p.a,
+    hp: p.hp,
+    alive: p.alive
+  }));
+  const eList = room.entities.map(e => ({
+    n: e.n,
+    on: e.on,
+    x: e.x,
+    y: e.y,
+    relocT: e.relocT
+  }));
+  broadcastRoom(room, { type: 'state', players: pList, entities: eList });
 }
 
 const server = http.createServer((req, res) => {
@@ -204,43 +348,66 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server });
 
 wss.on('connection', ws => {
-  const id = nextId++;
-  const startCoord = (N >> 1 | 1) + .5;
-  const player = { id, x: startCoord, y: startCoord, a: Math.random() * 6.28, hp: 200, alive: true, ws };
-  players.set(id, player);
-
-  ws.send(JSON.stringify({
-    type: 'init',
-    id,
-    N,
-    map: Array.from(M),
-    x: player.x,
-    y: player.y,
-    a: player.a,
-    hp: player.hp
-  }));
-
   ws.on('message', raw => {
     let data;
     try { data = JSON.parse(raw); } catch { return; }
-    if (data.type === 'move' && player.alive) {
-      if (typeof data.x === 'number' && Number.isFinite(data.x) && typeof data.y === 'number' && Number.isFinite(data.y)) {
-        player.x = data.x;
-        player.y = data.y;
+
+    if (data.type === 'create_room') {
+      removeClient(ws);
+      createRoom(ws, data.name);
+    } else if (data.type === 'join_room') {
+      const code = String(data.code || '').trim();
+      const room = rooms.get(code);
+      if (!room) {
+        sendTo(ws, { type: 'error', message: 'No backroom found with that 6-digit code.' });
+        return;
       }
-      if (typeof data.a === 'number' && Number.isFinite(data.a)) player.a = data.a;
-    } else if (data.type === 'respawn') {
-      player.x = startCoord;
-      player.y = startCoord;
-      player.a = Math.random() * 6.28;
-      player.hp = 200;
-      player.alive = true;
-      ws.send(JSON.stringify({ type: 'spawned', x: player.x, y: player.y, a: player.a, hp: player.hp }));
+      if (room.status === 'playing') {
+        sendTo(ws, { type: 'error', message: 'Cannot join: this backroom game has already started.' });
+        return;
+      }
+      removeClient(ws);
+      const playerId = nextPlayerId++;
+      const startCoord = (N >> 1 | 1) + .5;
+      const player = {
+        id: playerId,
+        name: sanitizeName(data.name),
+        x: startCoord,
+        y: startCoord,
+        a: Math.random() * 6.28,
+        hp: 200,
+        alive: true,
+        ws
+      };
+      room.players.set(playerId, player);
+      clientToRoom.set(ws, { code: room.code, playerId });
+      sendLobbyUpdate(room);
+    } else if (data.type === 'start_game') {
+      const info = clientToRoom.get(ws);
+      if (!info) return;
+      const room = rooms.get(info.code);
+      if (!room || room.hostId !== info.playerId || room.status !== 'lobby') return;
+      startRoomGame(room);
+    } else if (data.type === 'move') {
+      const info = clientToRoom.get(ws);
+      if (!info) return;
+      const room = rooms.get(info.code);
+      if (!room || room.status !== 'playing') return;
+      const p = room.players.get(info.playerId);
+      if (!p || !p.alive) return;
+      if (typeof data.x === 'number' && Number.isFinite(data.x) && typeof data.y === 'number' && Number.isFinite(data.y)) {
+        p.x = data.x;
+        p.y = data.y;
+      }
+      if (typeof data.a === 'number' && Number.isFinite(data.a)) p.a = data.a;
+    } else if (data.type === 'leave_room') {
+      removeClient(ws);
+      sendTo(ws, { type: 'left_room' });
     }
   });
 
   ws.on('close', () => {
-    players.delete(id);
+    removeClient(ws);
   });
 });
 
@@ -249,9 +416,11 @@ setInterval(() => {
   const now = Date.now();
   const dt = Math.min(.05, (now - last) / 1000);
   last = now;
-  tick(dt);
+  for (const room of [...rooms.values()]) {
+    tickRoom(room, dt);
+  }
 }, 50);
 
 server.listen(PORT, () => {
-  console.log(`Backrooms online server kjører på http://localhost:${PORT}`);
+  console.log(`Backrooms server listening on port ${PORT}`);
 });

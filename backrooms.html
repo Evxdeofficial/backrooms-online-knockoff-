@@ -4,23 +4,69 @@
 <style>
 html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:"Courier New",monospace;color:#e6d672}
 #c{position:absolute;inset:0;margin:auto;width:min(100vw,177.78vh);height:min(100vh,56.25vw);image-rendering:pixelated}
-#menu{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:rgba(14,11,0,.9);text-align:center;padding:20px}
-#menu h1{font-size:clamp(28px,6vw,60px);margin:0;letter-spacing:.12em;font-weight:400}
-#menu p{margin:0;max-width:560px;line-height:1.5}
-button{font:inherit;font-size:22px;padding:12px 44px;background:#cdb84c;border:0;color:#2a2200;cursor:pointer}
+#menu{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:rgba(14,11,0,.92);text-align:center;padding:20px;z-index:10}
+#menu h1{font-size:clamp(28px,6vw,56px);margin:0;letter-spacing:.12em;font-weight:400}
+.box{display:flex;flex-direction:column;gap:12px;width:min(420px,92vw);background:rgba(24,19,2,.85);border:2px solid #cdb84c;padding:20px}
+label{font-size:14px;text-align:left;color:#e6d672}
+input{font:inherit;font-size:18px;padding:10px 12px;background:#120f02;border:2px solid #cdb84c;color:#fff5b8;text-align:center}
+button{font:inherit;font-size:18px;padding:11px 22px;background:#cdb84c;border:0;color:#2a2200;cursor:pointer;font-weight:700}
+button:hover{background:#e2ce60}
+button:disabled{opacity:.45;cursor:not-allowed}
 button:focus-visible{outline:3px solid #fff}
+.row{display:flex;gap:10px}
+.row button{flex:1}
+.code-big{font-size:32px;letter-spacing:.2em;color:#fff8c4;padding:8px;background:#0e0b00;border:1px dashed #cdb84c}
+.status{font-size:14px;min-height:20px;color:#ffd27d}
+.plist{text-align:left;font-size:14px;max-height:140px;overflow:auto;padding:8px 12px;background:#0e0b00;border:1px solid rgba(205,184,76,.4)}
 #hb{position:absolute;left:14px;top:14px;width:220px;height:16px;border:2px solid #cdb84c;background:rgba(0,0,0,.6)}
 #hf{height:100%;width:100%;background:#b3261e}
 #inv{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);border:2px solid #cdb84c;padding:6px 16px;background:rgba(0,0,0,.55)}
 </style></head><body>
 <canvas id="c" width="640" height="360"></canvas>
 <div id="hb"><div id="hf"></div></div><div id="inv">[1] Flute</div>
-<div id="menu"><h1>Backrooms</h1><button id="go">Start</button></div>
+
+<div id="menu">
+  <h1>Backrooms</h1>
+
+  <div id="view-main" class="box">
+    <label for="pname">Your Name</label>
+    <input id="pname" type="text" maxlength="16" placeholder="Enter name...">
+    <div class="row">
+      <button id="btn-create">Create Backroom</button>
+      <button id="btn-join">Join Backroom</button>
+    </div>
+    <div id="main-status" class="status"></div>
+  </div>
+
+  <div id="view-join" class="box" style="display:none">
+    <label for="rcode">Enter 6-Digit Backroom Code</label>
+    <input id="rcode" type="text" inputmode="numeric" maxlength="6" placeholder="123456">
+    <div class="row">
+      <button id="btn-confirm-join">Join</button>
+      <button id="btn-back-main">Back</button>
+    </div>
+    <div id="join-status" class="status"></div>
+  </div>
+
+  <div id="view-room" class="box" style="display:none">
+    <div>Backroom Code:</div>
+    <div id="room-code" class="code-big">------</div>
+    <div id="room-count">Players in backroom: 1</div>
+    <div id="room-players" class="plist"></div>
+    <button id="btn-start-game" style="display:none">Start Game</button>
+    <div id="room-wait" style="font-size:14px;color:#e6d672">Waiting for host to start game...</div>
+    <button id="btn-leave-room">Leave Backroom</button>
+  </div>
+</div>
+
 <script>
+/* Automatisk oppkobling mot Render-serveren (fungerer også direkte fra PC-en) */
+const SERVER_WS = 'wss://backrooms-online-knockoff.onrender.com';
+
 const $=i=>document.getElementById(i),X=$('c').getContext('2d'),W=640,H=360,N=203,PS=3;
 const M=new Uint8Array(N*N),D=new Int32Array(N*N),Q=new Int32Array(N*N),zb=new Float32Array(W),KY={};
 let px,py,a,state='menu',inv=0,flute=0,flick=0,flickT=0,bobT=0,bobA=0,fallT=0,hp=200,shake=0,flash=0,bfsT=0,bgm=null,AC;
-let ws=null,myId=null,otherPlayers=[];
+let ws=null,myId=null,otherPlayers=[],pendingAction=null;
 const rnd=n=>Math.random()*n|0;
 
 /* Vegg-tekstur: gulnet tapet */
@@ -45,24 +91,28 @@ t.fillStyle='#fffbe0';t.fillRect(18,23,28,7);t.fillRect(18,34,28,7);
 t.strokeStyle='#4a442c';t.lineWidth=2;t.strokeRect(14,20,36,24);
 t.strokeStyle='rgba(40,36,20,.45)';t.lineWidth=1;t.strokeRect(.5,.5,63,63)}
 
-/* Figurer og spillere */
+/* Figurer og universell spillerblokk */
 function fb(n,col){const k=document.createElement('canvas');k.width=100;k.height=200;const g=k.getContext('2d');
 g.fillStyle=col;g.fillRect(25,60,50,140);g.beginPath();g.arc(50,40,30,0,7);g.fill();
 g.fillStyle='#000';g.fillRect(38,32,8,8);g.fillRect(56,32,8,8);g.fillStyle='#fff';g.font='13px monospace';g.textAlign='center';g.fillText(n,50,120);return k}
+function makePlayerBlock(){const k=document.createElement('canvas');k.width=100;k.height=160;const g=k.getContext('2d');
+g.fillStyle='#3b82f6';g.fillRect(15,20,70,135);
+g.strokeStyle='#93c5fd';g.lineWidth=4;g.strokeRect(17,22,66,131);
+g.fillStyle='#1d4ed8';g.fillRect(25,35,50,35);return k}
 const E=[
 {n:'Ole',f:'ole.png',sp:PS*.25,dmg:100,rate:2.4,col:'#4a7'},
 {n:'Jan Halvar',f:'jan_halvar.png',sp:PS*.6,dmg:40,rate:1.2,col:'#a47'},
 {n:'Knut Egil',f:'knut_egil.png',sp:PS*.5,dmg:25,rate:.6,col:'#74a'}];
 E.forEach(e=>{e.im=new Image();e.im.src=e.f;e.fb=fb(e.n,e.col);e.on=false;e.x=0;e.y=0;e.d=99;e.seen=0;e.seenT=0;e.vis=false;e.flee=0});
 const OLE=E[0],JAN=E[1],KNUT=E[2];
-const playerSprite=fb('Player','#48a');
+const playerBlock=makePlayerBlock();
 
 /* Labyrint */
 const blk=(x,y)=>{const r=.22;return M[(y-r|0)*N+(x-r|0)]||M[(y-r|0)*N+(x+r|0)]||M[(y+r|0)*N+(x-r|0)]||M[(y+r|0)*N+(x+r|0)]};
 function bfs(){D.fill(-1);let h=0,t=0;const s=(py|0)*N+(px|0);D[s]=0;Q[t++]=s;
 while(h<t){const c=Q[h++],d=D[c]+1;for(const o of[1,-1,N,-N]){const n=c+o;if(!M[n]&&D[n]<0){D[n]=d;Q[t++]=n}}}}
 
-/* Lokal lyd (kun for denne spilleren) */
+/* Lokal lyd */
 function thump(f,d,v){if(!AC)return;const t=AC.currentTime,o=AC.createOscillator(),g=AC.createGain();o.frequency.setValueAtTime(f,t);o.frequency.exponentialRampToValueAtTime(30,t+d);
 g.gain.setValueAtTime(v,t);g.gain.exponentialRampToValueAtTime(.001,t+d);o.connect(g);g.connect(AC.destination);o.start(t);o.stop(t+d)}
 function hum(){[[100,'sawtooth',.012],[120,'square',.006],[50,'sine',.05]].forEach(([f,ty,v])=>{const o=AC.createOscillator(),g=AC.createGain();o.type=ty;o.frequency.value=f;g.gain.value=v;o.connect(g);g.connect(AC.destination);o.start()})}
@@ -73,47 +123,116 @@ function useFlute(){if(flute>0)return;const z=snd('fløyte.mp3',1);flute=6.5;
 z.onloadedmetadata=()=>{if(z.duration>0&&isFinite(z.duration)){flute=z.duration;if(KNUT.on)KNUT.flee=flute}};
 if(KNUT.on)KNUT.flee=flute}
 
-/* Nettverk & spillflyt */
-const HP0=200,REGEN=0,BG=.7,CHV=.4*2.3,SONG={'Ole':'ole.mp3','Jan Halvar':'jan_halvar.mp3','Knut Egil':'knut_egil.mp3'};
-
-function connectNet(){
-if(ws)ws.close();
-const proto=location.protocol==='https:'?'wss:':'ws:';
-ws=new WebSocket(proto+'//'+location.host);
-ws.onmessage=ev=>{
-const msg=JSON.parse(ev.data);
-if(msg.type==='init'){
-myId=msg.id;
-M.set(msg.map);
-px=msg.x;py=msg.y;a=msg.a;hp=msg.hp;
-bfs();
-}else if(msg.type==='spawned'){
-px=msg.x;py=msg.y;a=msg.a;hp=msg.hp;state='play';
-if(AC)AC.close();stopAll();AC=new(window.AudioContext||window.webkitAudioContext)();hum();
-bgm=snd('memory.mp3',BG,true);
-}else if(msg.type==='state'){
-otherPlayers=(msg.players||[]).filter(p=>p.id!==myId&&p.alive);
-for(const s of (msg.entities||[])){
-const e=E.find(x=>x.n===s.n);if(!e)continue;
-const wasOn=e.on;
-e.on=s.on;e.x=s.x;e.y=s.y;
-if(e.on&&!wasOn){e.au=snd(SONG[e.n],CHV,e===KNUT)}
-else if(!e.on&&e.au){e.au.pause();e.au=null}
+/* Meny & lobby */
+function showView(v){
+  $('view-main').style.display=v==='main'?'flex':'none';
+  $('view-join').style.display=v==='join'?'flex':'none';
+  $('view-room').style.display=v==='room'?'flex':'none';
 }
-}else if(msg.type==='hit'){
-hp=msg.hp;thump(90,.3,.7);flash=.5;shake=.4;
-}else if(msg.type==='dead'){
-hp=0;fall();
-}}}
-
-function start(){
-if(AC)AC.close();stopAll();AC=new(window.AudioContext||window.webkitAudioContext)();hum();
-px=py=(N>>1|1)+.5;a=Math.random()*6.28;inv=0;flute=0;bobT=0;bobA=0;shake=flash=0;hp=HP0;
-E.forEach(e=>{e.on=false;e.au=null;e.d=99;e.seen=0;e.seenT=0;e.flee=0});
-state='play';bgm=snd('memory.mp3',BG,true);
-if(!ws||ws.readyState>1)connectNet();
-else if(ws.readyState===1)ws.send(JSON.stringify({type:'respawn'}));
+function getName(){
+  const v=($('pname').value||'').trim().replace(/\s+/g,' ').slice(0,16);
+  return v||'Player';
 }
+function ensureSocket(onOpen){
+  if(ws&&ws.readyState===1){onOpen();return}
+  pendingAction=onOpen;
+  if(ws&&ws.readyState===0)return;
+  ws=new WebSocket(SERVER_WS);
+  ws.onopen=()=>{
+    const fn=pendingAction;pendingAction=null;
+    if(fn)fn();
+  };
+  ws.onerror=()=>{
+    $('main-status').textContent='Could not connect to server ('+SERVER_WS+'). It may be waking up—try again in a moment.';
+    $('join-status').textContent='Could not connect to server ('+SERVER_WS+'). It may be waking up—try again in a moment.';
+  };
+  ws.onmessage=ev=>{
+    let msg;try{msg=JSON.parse(ev.data)}catch{return}
+    if(msg.type==='lobby'){
+      $('room-code').textContent=msg.code;
+      $('room-count').textContent='Players in backroom: '+msg.players.length;
+      $('room-players').innerHTML=msg.players.map(p=>
+        '<div>• '+p.name.replace(/[<>&]/g,'')+(p.id===msg.hostId?' (Host)':'')+'</div>'
+      ).join('');
+      const amHost=msg.hostId===myId||(msg.players.length===1&&msg.players[0].name===getName());
+      $('btn-start-game').style.display=amHost?'block':'none';
+      $('room-wait').style.display=amHost?'none':'block';
+      showView('room');
+    }else if(msg.type==='game_start'){
+      myId=msg.playerId;
+      M.set(msg.map);
+      px=msg.x;py=msg.y;a=msg.a;hp=msg.hp;
+      inv=0;flute=0;bobT=0;bobA=0;shake=flash=0;
+      E.forEach(e=>{e.on=false;if(e.au){e.au.pause();e.au=null};e.d=99;e.seen=0;e.seenT=0;e.flee=0});
+      bfs();
+      if(AC)AC.close();stopAll();AC=new(window.AudioContext||window.webkitAudioContext)();hum();
+      bgm=snd('memory.mp3',.7,true);
+      state='play';
+      $('menu').style.display='none';
+      $('c').requestPointerLock();
+    }else if(msg.type==='state'){
+      otherPlayers=(msg.players||[]).filter(p=>p.id!==myId&&p.alive);
+      for(const s of (msg.entities||[])){
+        const e=E.find(x=>x.n===s.n);if(!e)continue;
+        const wasOn=e.on;
+        e.on=s.on;e.x=s.x;e.y=s.y;
+        if(e.on&&!wasOn){e.au=snd({'Ole':'ole.mp3','Jan Halvar':'jan_halvar.mp3','Knut Egil':'knut_egil.mp3'}[e.n],.4*2.3,e===KNUT)}
+        else if(!e.on&&e.au){e.au.pause();e.au=null}
+      }
+    }else if(msg.type==='hit'){
+      hp=msg.hp;thump(90,.3,.7);flash=.5;shake=.4;
+    }else if(msg.type==='dead'){
+      hp=0;fall();
+    }else if(msg.type==='room_destroyed'){
+      stopAll();
+      if(AC){AC.close();AC=null}
+      if(document.pointerLockElement)document.exitPointerLock();
+      state='menu';
+      otherPlayers=[];
+      showView('main');
+      $('main-status').textContent=msg.reason||'Backroom was destroyed.';
+      $('menu').style.display='flex';
+    }else if(msg.type==='left_room'){
+      showView('main');
+    }else if(msg.type==='error'){
+      $('main-status').textContent=msg.message;
+      $('join-status').textContent=msg.message;
+    }
+  };
+}
+
+$('btn-create').onclick=()=>{
+  $('main-status').textContent='';
+  const name=getName();
+  ensureSocket(()=>ws.send(JSON.stringify({type:'create_room',name})));
+};
+$('btn-join').onclick=()=>{
+  $('main-status').textContent='';
+  $('join-status').textContent='';
+  $('rcode').value='';
+  showView('join');
+};
+$('btn-back-main').onclick=()=>showView('main');
+$('btn-confirm-join').onclick=()=>{
+  const code=($('rcode').value||'').trim();
+  if(!/^\d{6}$/.test(code)){
+    $('join-status').textContent='Please enter a valid 6-digit code.';
+    return;
+  }
+  $('join-status').textContent='';
+  const name=getName();
+  ensureSocket(()=>ws.send(JSON.stringify({type:'join_room',code,name})));
+};
+$('btn-start-game').onclick=()=>{
+  if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'start_game'}));
+};
+$('btn-leave-room').onclick=()=>{
+  if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'leave_room'}));
+  else showView('main');
+};
+
+/* Spillflyt */
+const HP0=200,REGEN=0,BG=.7,CHV=.4*2.3;
 function despawn(e){e.on=false;if(e.au){e.au.pause();e.au=null}}
 function fall(){state='fall';fallT=0;thump(60,1.4,.9);stopAll();E.forEach(e=>e.vis=false)}
 
@@ -142,7 +261,7 @@ if(e.vis)e.seenT+=dt;else{if(e.seenT>.3&&Math.random()<2/9){despawn(e);continue}
 $('hf').style.width=Math.max(0,hp/HP0*100)+'%';
 $('inv').style.background=flute>0?'#6a5a10':'rgba(0,0,0,.55)'}
 
-/* Tegning (raycasting + perspektivgulv og tak) */
+/* Tegning (raycasting + perspektivgulv og tak + universell blokk & nametag) */
 const vg=X.createRadialGradient(W/2,H/2,H*.3,W/2,H/2,H*.9);vg.addColorStop(0,'rgba(0,0,0,0)');vg.addColorStop(1,'rgba(0,0,0,.6)');
 const fc=document.createElement('canvas');fc.width=W;fc.height=H;const fX=fc.getContext('2d'),fIm=fX.createImageData(W,H),fd=fIm.data;
 const fT=document.createElement('canvas');fT.width=fT.height=64;fT.getContext('2d').drawImage(FT,0,0);const ftd=fT.getContext('2d').getImageData(0,0,64,64).data;
@@ -182,19 +301,32 @@ let wx=side?px+pd*rx:py+pd*ry;wx-=Math.floor(wx);let tx=wx*64|0;if((!side&&rx>0)
 const lh=H/pd,top=H/2-lh/2,y0=Math.floor(top),y1=Math.ceil(top+lh);
 X.drawImage(T,tx,0,1,64,i,y0,1,y1-y0);
 X.fillStyle='rgba(12,9,0,'+Math.min(.97,pd/16+(side?.14:0)+flick).toFixed(2)+')';X.fillRect(i,y0,1,y1-y0)}
-/* Sprites (figurer + andre spillere) */
+
+/* Sprites: figurer + universell spillerblokk med nametag */
 E.forEach(e=>e.vis=false);
 const iv=1/(pX*dy-dx*pY);
 const drawables=[
-...E.filter(e=>e.on).map(e=>({ref:e,x:e.x,y:e.y,src:e.im.naturalWidth?e.im:e.fb,isEnt:true})),
-...otherPlayers.map(p=>({ref:null,x:p.x,y:p.y,src:playerSprite,isEnt:false}))
+...E.filter(e=>e.on).map(e=>({ref:e,x:e.x,y:e.y,src:e.im.naturalWidth?e.im:e.fb,isEnt:true,name:null})),
+...otherPlayers.map(p=>({ref:null,x:p.x,y:p.y,src:playerBlock,isEnt:false,name:p.name||'Player'}))
 ];
 const sp=drawables.map(d=>{const ex=d.x-px,ey=d.y-py;return{...d,tx:iv*(dy*ex-dx*ey),ty:iv*(-pY*ex+pX*ey)}}).filter(o=>o.ty>.15).sort((p,r)=>r.ty-p.ty);
-for(const{ref,tx,ty,src,isEnt}of sp){const iw=src.naturalWidth||src.width,ih=src.naturalHeight||src.height;
-const cxp=W/2*(1+tx/ty),wh=H/ty,sh=wh*.95,sw=sh*iw/ih,bot=H/2+wh/2,tp=bot-sh,x0=cxp-sw/2;
+for(const{ref,tx,ty,src,isEnt,name}of sp){const iw=src.naturalWidth||src.width,ih=src.naturalHeight||src.height;
+const cxp=W/2*(1+tx/ty),wh=H/ty,sh=wh*(isEnt?.95:.75),sw=sh*iw/ih,bot=H/2+wh/2,tp=bot-sh,x0=cxp-sw/2;
 if(isEnt&&ref)ref.vis=cxp>0&&cxp<W&&ty<zb[cxp|0];
 X.globalAlpha=Math.max(.25,1-ty/18);
-for(let i=Math.max(0,x0|0);i<Math.min(W,x0+sw);i++){if(ty>=zb[i])continue;X.drawImage(src,Math.min(iw-1,(i-x0)/sw*iw|0),0,1,ih,i,tp,1,sh)}X.globalAlpha=1}
+for(let i=Math.max(0,x0|0);i<Math.min(W,x0+sw);i++){if(ty>=zb[i])continue;X.drawImage(src,Math.min(iw-1,(i-x0)/sw*iw|0),0,1,ih,i,tp,1,sh)}
+X.globalAlpha=1;
+if(!isEnt&&name&&cxp>0&&cxp<W&&ty<zb[cxp|0]&&ty<16){
+const fs=Math.max(10,Math.min(18,140/ty|0));
+X.font=fs+'px "Courier New",monospace';
+X.textAlign='center';
+const tw=X.measureText(name).width+10;
+const ny=tp-6;
+X.fillStyle='rgba(0,0,0,.7)';
+X.fillRect(cxp-tw/2,ny-fs,tw,fs+4);
+X.fillStyle='#fffbe0';
+X.fillText(name,cxp,ny);
+}}
 X.restore();
 X.fillStyle=vg;X.fillRect(0,0,W,H);
 if(flash>0){X.fillStyle='rgba(180,0,0,'+flash+')';X.fillRect(0,0,W,H)}
@@ -205,12 +337,17 @@ addEventListener('keydown',e=>{KY[e.code]=1;if(state=='play'&&(e.code=='Digit1'|
 addEventListener('keyup',e=>KY[e.code]=0);
 document.addEventListener('mousemove',e=>{if(document.pointerLockElement&&state=='play')a+=e.movementX*.0025*(inv>0?-1:1)});
 $('c').onclick=()=>{if(state=='play')$('c').requestPointerLock()};
-$('go').onclick=()=>{start();$('menu').style.display='none';$('c').requestPointerLock()};
 let last=0;
 function loop(t){requestAnimationFrame(loop);const dt=Math.min(.05,(t-last)/1000||0);last=t;
 if(state=='play')upd(dt);
-else if(state=='fall'){fallT+=dt;if(fallT>2.8){state='menu';if(AC)AC.close();document.exitPointerLock();
-$('menu').style.display='flex'}}
+else if(state=='fall'){fallT+=dt;if(fallT>2.8){
+  if(document.pointerLockElement)document.exitPointerLock();
+  if(AC){AC.close();AC=null}
+  state='menu';
+  showView('main');
+  $('main-status').textContent='You died.';
+  $('menu').style.display='flex';
+}}
 if(state!='menu')draw();
 shake=Math.max(0,shake-dt);flash=Math.max(0,flash-dt*.8)}
 requestAnimationFrame(loop);
