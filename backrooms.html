@@ -149,12 +149,13 @@ function ensureSocket(onOpen){
   ws.onmessage=ev=>{
     let msg;try{msg=JSON.parse(ev.data)}catch{return}
     if(msg.type==='lobby'){
+      if(typeof msg.youId==='number')myId=msg.youId;
       $('room-code').textContent=msg.code;
       $('room-count').textContent='Players in backroom: '+msg.players.length;
       $('room-players').innerHTML=msg.players.map(p=>
         '<div>• '+p.name.replace(/[<>&]/g,'')+(p.id===msg.hostId?' (Host)':'')+'</div>'
       ).join('');
-      const amHost=msg.hostId===myId||(msg.players.length===1&&msg.players[0].name===getName());
+      const amHost=myId!==null&&msg.hostId===myId;
       $('btn-start-game').style.display=amHost?'block':'none';
       $('room-wait').style.display=amHost?'none':'block';
       showView('room');

@@ -61,8 +61,8 @@ function bfsFrom(M, sx0, sy0, D, Q) {
   }
 }
 
-const rooms = new Map(); // code -> room
-const clientToRoom = new Map(); // ws -> { code, playerId }
+const rooms = new Map();
+const clientToRoom = new Map();
 let nextPlayerId = 1;
 
 function makeCode() {
@@ -71,6 +71,33 @@ function makeCode() {
     code = String(100000 + rnd(900000));
   } while (rooms.has(code));
   return code;
+}
+
+function sanitizeName(raw) {
+  const clean = String(raw || '').trim().replace(/\s+/g, ' ').slice(0, 16);
+  return clean || 'Player';
+}
+
+function sendTo(ws, obj) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+
+function sendLobbyUpdate(room) {
+  const list = [...room.players.values()].map(p => ({
+    id: p.id,
+    name: p.name,
+    isHost: p.id === room.hostId
+  }));
+  for (const p of room.players.values()) {
+    sendTo(p.ws, {
+      type: 'lobby',
+      youId: p.id,
+      code: room.code,
+      status: room.status,
+      hostId: room.hostId,
+      players: list
+    });
+  }
 }
 
 function createRoom(hostWs, name) {
@@ -93,7 +120,7 @@ function createRoom(hostWs, name) {
   const room = {
     code,
     hostId: playerId,
-    status: 'lobby', // 'lobby' | 'playing'
+    status: 'lobby',
     M,
     D,
     Q,
@@ -111,35 +138,11 @@ function createRoom(hostWs, name) {
   return room;
 }
 
-function sanitizeName(raw) {
-  const clean = String(raw || '').trim().replace(/\s+/g, ' ').slice(0, 16);
-  return clean || 'Player';
-}
-
-function sendTo(ws, obj) {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
-}
-
 function broadcastRoom(room, obj) {
   const msg = JSON.stringify(obj);
   for (const p of room.players.values()) {
     if (p.ws && p.ws.readyState === 1) p.ws.send(msg);
   }
-}
-
-function sendLobbyUpdate(room) {
-  const list = [...room.players.values()].map(p => ({
-    id: p.id,
-    name: p.name,
-    isHost: p.id === room.hostId
-  }));
-  broadcastRoom(room, {
-    type: 'lobby',
-    code: room.code,
-    status: room.status,
-    hostId: room.hostId,
-    players: list
-  });
 }
 
 function startRoomGame(room) {
