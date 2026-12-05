@@ -76,21 +76,6 @@ for(let i=0;i<64;i+=8){t.fillStyle='rgba(110,85,10,.22)';t.fillRect(i,0,3,64);t.
 for(let i=0;i<64;i+=16)for(let j=0;j<64;j+=16){t.fillStyle='rgba(120,95,15,.25)';t.fillRect(i+2,j+6,4,4)}
 for(let i=0;i<30;i++){t.fillStyle='rgba(70,50,0,'+Math.random()*.12+')';t.fillRect(rnd(64),rnd(64),1+rnd(3),4+rnd(20))}}
 
-/* Gulv-tekstur: slitt gult teppe */
-const FT=document.createElement('canvas');FT.width=FT.height=64;
-{const t=FT.getContext('2d');t.fillStyle='#8d7934';t.fillRect(0,0,64,64);
-for(let y=0;y<64;y+=2)for(let x=0;x<64;x+=2){const v=rnd(3);t.fillStyle=v===0?'rgba(55,44,10,.28)':v===1?'rgba(220,198,105,.14)':'rgba(95,80,28,.16)';t.fillRect(x,y,2,2)}
-t.strokeStyle='rgba(45,35,8,.22)';t.lineWidth=1;t.strokeRect(.5,.5,63,63)}
-
-/* Tak-tekstur: akustiske takplater med lysrørarmatur */
-const CT=document.createElement('canvas');CT.width=CT.height=64;
-{const t=CT.getContext('2d');t.fillStyle='#aba27c';t.fillRect(0,0,64,64);
-for(let y=0;y<64;y+=2)for(let x=0;x<64;x+=2){if(rnd(4)===0){t.fillStyle='rgba(65,60,40,.16)';t.fillRect(x,y,2,2)}}
-t.fillStyle='#f8f2c4';t.fillRect(14,20,36,24);
-t.fillStyle='#fffbe0';t.fillRect(18,23,28,7);t.fillRect(18,34,28,7);
-t.strokeStyle='#4a442c';t.lineWidth=2;t.strokeRect(14,20,36,24);
-t.strokeStyle='rgba(40,36,20,.45)';t.lineWidth=1;t.strokeRect(.5,.5,63,63)}
-
 /* Figurer og universell spillerblokk */
 function fb(n,col){const k=document.createElement('canvas');k.width=100;k.height=200;const g=k.getContext('2d');
 g.fillStyle=col;g.fillRect(25,60,50,140);g.beginPath();g.arc(50,40,30,0,7);g.fill();
@@ -262,46 +247,26 @@ if(e.vis)e.seenT+=dt;else{if(e.seenT>.3&&Math.random()<2/9){despawn(e);continue}
 $('hf').style.width=Math.max(0,hp/HP0*100)+'%';
 $('inv').style.background=flute>0?'#6a5a10':'rgba(0,0,0,.55)'}
 
-/* Tegning (raycasting + perspektivgulv og tak + universell blokk & nametag) */
+/* Tegning (raycasting som i gammel versjon + universell blokk & nametag) */
 const vg=X.createRadialGradient(W/2,H/2,H*.3,W/2,H/2,H*.9);vg.addColorStop(0,'rgba(0,0,0,0)');vg.addColorStop(1,'rgba(0,0,0,.6)');
-const fc=document.createElement('canvas');fc.width=W;fc.height=H;const fX=fc.getContext('2d'),fIm=fX.createImageData(W,H),fd=fIm.data;
-const fT=document.createElement('canvas');fT.width=fT.height=64;fT.getContext('2d').drawImage(FT,0,0);const ftd=fT.getContext('2d').getImageData(0,0,64,64).data;
-const cT=document.createElement('canvas');cT.width=cT.height=64;cT.getContext('2d').drawImage(CT,0,0);const ctd=cT.getContext('2d').getImageData(0,0,64,64).data;
-function clearLos(x0,y0,x1,y1){
-const dx=x1-x0,dy=y1-y0,steps=Math.max(1,Math.ceil(Math.hypot(dx,dy)*2));
-for(let s=1;s<steps;s++){const t=s/steps,mx=(x0+dx*t)|0,my=(y0+dy*t)|0;
-if(mx<0||my<0||mx>=N||my>=N||M[my*N+mx])return false}
-return true}
-
 function draw(){
 X.fillStyle='#000';X.fillRect(0,0,W,H);X.save();
-let sx=Math.cos(bobT)*5*bobA,sy=Math.abs(Math.sin(bobT))*4*bobA,rot=Math.cos(bobT)*.022*bobA,q=0;
+let sx=0,sy=0,rot=0,q=0;
 if(shake>0){sx+=(Math.random()-.5)*shake*30;sy+=(Math.random()-.5)*shake*30}
 if(state=='fall'){q=Math.min(1,fallT/2.8);const am=1-q*.7;sx+=(Math.random()-.5)*30*am;sy+=(Math.random()-.5)*30*am-q*q*70;rot=q*q*.5}
-X.translate(W/2+sx,H/2+sy);X.rotate(rot);X.translate(-W/2,-H/2);
+X.translate(W/2+sx,H/2+sy+Math.sin(bobT)*2);X.rotate(rot);X.translate(-W/2,-H/2);
 if((flickT-=.016)<=0&&Math.random()<.01)flickT=.15;flick=flickT>0&&Math.random()<.5?.3:0;
 const dx=Math.cos(a),dy=Math.sin(a),pX=-dy*.66,pY=dx*.66;
-const rx0=dx-pX,ry0=dy-pY,rx1=dx+pX,ry1=dy+pY,posZ=.5*H;
-for(let y=0;y<H;y++){const isFl=y>H/2;if(y===H/2)continue;
-const p=isFl?(y-H/2):(H/2-y),rowDist=posZ/p;
-const flX=rowDist*(rx1-rx0)/W,flY=rowDist*(ry1-ry0)/W;
-let wx=px+rowDist*rx0,wy=py+rowDist*ry0;
-const td=isFl?ftd:ctd,fog=Math.max(.06,1-rowDist/15-(isFl?.18:0)+flick*(isFl?0:.5));
-for(let x=0;x<W;x++){const mx=wx|0,my=wy|0,di=(y*W+x)*4;
-if(mx<0||my<0||mx>=N||my>=N||M[my*N+mx]){fd[di]=fd[di+1]=fd[di+2]=0;fd[di+3]=255;wx+=flX;wy+=flY;continue}
-const tx=((wx%1+1)%1)*64|0,ty=((wy%1+1)%1)*64|0,si=(ty*64+tx)*4;
-const lit=clearLos(px,py,wx,wy)?fog:fog*.18;
-fd[di]=td[si]*lit;fd[di+1]=td[si+1]*lit;fd[di+2]=td[si+2]*lit;fd[di+3]=255;wx+=flX;wy+=flY}}
-fX.putImageData(fIm,0,0);X.drawImage(fc,-40,-40,W+80,H+80);
+let gr=X.createLinearGradient(0,-30,0,H/2);gr.addColorStop(0,'#cfc58a');gr.addColorStop(1,'#2e2810');X.fillStyle=gr;X.fillRect(-60,-60,W+120,H/2+60);
+gr=X.createLinearGradient(0,H/2,0,H);gr.addColorStop(0,'#1c180a');gr.addColorStop(1,'#80702c');X.fillStyle=gr;X.fillRect(-60,H/2,W+120,H/2+60);
 for(let i=0;i<W;i++){const cx=2*i/W-1,rx=dx+pX*cx,ry=dy+pY*cx;let mx=px|0,my=py|0;
 const ddx=Math.abs(1/rx),ddy=Math.abs(1/ry),stx=rx<0?-1:1,sty=ry<0?-1:1;
 let sdx=(rx<0?px-mx:mx+1-px)*ddx,sdy=(ry<0?py-my:my+1-py)*ddy,side=0;
 for(let n=0;n<130;n++){if(sdx<sdy){sdx+=ddx;mx+=stx;side=0}else{sdy+=ddy;my+=sty;side=1}if(M[my*N+mx])break}
 const pd=Math.max(.05,side?sdy-ddy:sdx-ddx);zb[i]=pd;
 let wx=side?px+pd*rx:py+pd*ry;wx-=Math.floor(wx);let tx=wx*64|0;if((!side&&rx>0)||(side&&ry<0))tx=63-tx;
-const lh=H/pd,top=H/2-lh/2,y0=Math.floor(top),y1=Math.ceil(top+lh);
-X.drawImage(T,tx,0,1,64,i,y0,1,y1-y0);
-X.fillStyle='rgba(12,9,0,'+Math.min(.97,pd/16+(side?.14:0)+flick).toFixed(2)+')';X.fillRect(i,y0,1,y1-y0)}
+const lh=H/pd,top=H/2-lh/2;X.drawImage(T,tx,0,1,64,i,top,1,lh);
+X.fillStyle='rgba(12,9,0,'+Math.min(.97,pd/16+(side?.14:0)+flick).toFixed(2)+')';X.fillRect(i,top,1,lh)}
 
 /* Sprites: figurer + universell spillerblokk med nametag */
 E.forEach(e=>e.vis=false);
